@@ -1,6 +1,6 @@
 {
   "desktop": {
-    "version": "1.2.18"
+    "version": "1.2.19"
   },
   "android": {
     "version": "1.2.17",
@@ -11,7 +11,7 @@
     "versionCode": 32
   },
   "ios": {
-    "version": "1.2.16",
-    "buildNumber": 23
+    "version": "1.2.17",
+    "buildNumber": 24
   }
 }
