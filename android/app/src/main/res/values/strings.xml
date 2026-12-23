@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Panda</string>
+    <string name="offline_channel">离线缓存</string>
+    <string name="offline_title">正在缓存</string>
+    <string name="offline_text">%1$d 个任务进行中</string>
 </resources>

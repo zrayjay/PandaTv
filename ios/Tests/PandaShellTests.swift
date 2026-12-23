@@ -44,6 +44,21 @@ final class PandaShellTests: XCTestCase {
     }
   }
 
+  func testProxyRecoversAfterInterruptedServing() throws {
+    let configURL = try XCTUnwrap(URL(string: "\(server.origin)/__panda/config.json"))
+    XCTAssertEqual(try syncRequest(URLRequest(url: configURL)).1.statusCode, 200)
+    let previousPort = server.port
+    server.interruptServingForTests()
+    XCTAssertFalse(server.isServing)
+    XCTAssertEqual(try server.recoverIfNeeded(), previousPort)
+    XCTAssertTrue(server.isServing)
+    let (data, response) = try syncRequest(URLRequest(url: try XCTUnwrap(URL(string: "\(server.origin)/__panda/config.json"))))
+    XCTAssertEqual(response.statusCode, 200)
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertEqual(json["token"] as? String, testKey)
+    XCTAssertEqual(json["origin"] as? String, server.origin)
+  }
+
   func testConfigAndStaticServing() throws {
     let configURL = URL(string: "\(server.origin)/__panda/config.json")!
     let (data, resp) = try syncRequest(URLRequest(url: configURL))
@@ -310,6 +325,28 @@ final class PandaShellTests: XCTestCase {
     }
     let raw = try XCTUnwrap(URL(string: segment))
     XCTAssertEqual(try syncRequest(URLRequest(url: raw)).1.mimeType, "application/octet-stream")
+
+    let large = Data((0..<768 * 1024).map { UInt8($0 % 251) })
+    try large.write(to: tempDir.appendingPathComponent("web/large"))
+    let largeURL = try XCTUnwrap(URL(string: base + encoded(server.origin + "/large") + "&format=mp4"))
+    let started = Date()
+    let (largeBody, largeResponse) = try syncRequest(URLRequest(url: largeURL))
+    XCTAssertEqual(largeResponse.statusCode, 200)
+    XCTAssertEqual(largeBody, large)
+    XCTAssertLessThan(Date().timeIntervalSince(started), 8)
+    for offset in [0, 64 * 1024, 256 * 1024, 512 * 1024] {
+      var aborted = URLRequest(url: largeURL)
+      aborted.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+      let task = session.dataTask(with: aborted)
+      task.resume()
+      Thread.sleep(forTimeInterval: 0.02)
+      task.cancel()
+    }
+    var ranged = URLRequest(url: largeURL)
+    ranged.setValue("bytes=4096-", forHTTPHeaderField: "Range")
+    let (tail, tailResponse) = try syncRequest(ranged)
+    XCTAssertEqual(tailResponse.statusCode, 206)
+    XCTAssertEqual(tail, large.dropFirst(4096))
     let html = try XCTUnwrap(URL(string: base + encoded(server.origin + "/index.html") + "&format=mp4"))
     XCTAssertEqual(try syncRequest(URLRequest(url: html)).1.mimeType, "text/html")
     let invalid = try XCTUnwrap(URL(string: "\(server.origin)/__panda/seg/invalid?format=mp4"))

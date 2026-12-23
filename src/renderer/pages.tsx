@@ -21,6 +21,8 @@ import { RouteSettings } from './RouteSettings'
 import { AboutNotices } from './AboutNotices'
 
 const WatchPlayer = memo(lazy(() => import('./Player')))
+const DownloadsPanel = lazy(() => import('./Downloads').then(module => ({ default: module.DownloadsPanel })))
+const DownloadSheet = lazy(() => import('./Downloads').then(module => ({ default: module.DownloadSheet })))
 
 /** How long a detail page is looked at before its episode is prepared. */
 const DWELL_MS = 1200
@@ -532,6 +534,14 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
   }, [])
   useBackHandler(episodesOpen && !fullscreen, closeEpisodes)
 
+  const [downloadOpen, setDownloadOpen] = useState(false)
+  const downloadButton = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => { if (fullscreen) setDownloadOpen(false) }, [fullscreen])
+  const closeDownload = useCallback(() => {
+    setDownloadOpen(false)
+    requestAnimationFrame(() => downloadButton.current?.focus({ preventScroll: true }))
+  }, [])
+
   useEffect(() => {
     if (initialEpisode > 0) {
       setSelected({ episode: initialEpisode, key: initialKey })
@@ -548,6 +558,19 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
   const item: Detail | undefined = result.data ? { ...(enriched.data ?? result.data), ...availability.data,
     ...(result.data.type === 'variety' ? { unit: '期' as const } : {}) } : undefined
   const showEpisodes = Boolean(episodesOpen && !fullscreen && item?.episodes)
+  const showDownload = Boolean(downloadOpen && !fullscreen && item?.episodes && !showEpisodes)
+  const downloads = window.panda.downloads
+  const download = async () => {
+    if (!item || !downloads) return
+    if (item.episodes) { setDownloadOpen(true); return }
+    const view = { label: extra.downloadView, onClick: () => go('/me/downloads') }
+    try {
+      const existing = (await downloads.get()).tasks.find(task => task.workId === id && task.episode === 1)
+      if (existing && existing.state !== 'paused' && existing.state !== 'failed') { notify(extra.downloadAlready, view); return }
+      await downloads.add(item, [{ episode: 1, key: item.episodeKeys?.[0] }], state.settings.quality)
+      notify(extra.downloadAdded, view)
+    } catch (error) { notify(errorText(error)) }
+  }
   const historyEpisode = history && (availability.data ? episodeToPlay(availability.data, history.episode, history.episodeKey) : history.episode)
   const activeEpisode = currentEpisode ?? historyEpisode ?? 1
   const leaveLoading = () => {
@@ -578,7 +601,7 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
       </div>
     </div>
     <div className="mobile-watch__info" inert={fullscreenView}>
-    <div className="mobile-watch__body" inert={showEpisodes} aria-hidden={showEpisodes}>
+    <div className="mobile-watch__body" inert={showEpisodes || showDownload} aria-hidden={showEpisodes || showDownload}>
       {result.error ? <ErrorState error={result.error} retry={result.reload} /> : !item ? <div className="watch-head watch-head--loading" aria-busy="true">
         <span className="skel skel--text" />
         <span className="skel skel--text skel--short" />
@@ -586,6 +609,8 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
         <section className="watch-head">
           <div className="watch-head__row">
             <h1 className="watch-head__title">{item.title}</h1>
+            {downloads && <button ref={downloadButton} type="button" className="icon-btn watch-head__download" aria-label={extra.download}
+              aria-haspopup={item.episodes ? 'dialog' : undefined} onClick={() => void download()}><Icon name="download" /></button>}
             <FavoriteButton id={id} compact />
           </div>
           <MetaRow item={item} className="watch-head__meta" region max={4} completion />
@@ -613,6 +638,7 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
         title={<h2 className="section__title">{t.detail.episodes}</h2>}
         close={<button type="button" className="icon-btn" aria-label={t.action.close} onClick={closeEpisodes} autoFocus><Icon name="close" /></button>} />
     </section>}
+    {showDownload && item && <Suspense fallback={null}><DownloadSheet item={item} onClose={closeDownload} /></Suspense>}
     </div>
   </main>
 }
@@ -733,18 +759,33 @@ export function SearchPage({ query }: { query: string }) {
   </main>
 }
 
-export function LibraryPage({ historyTab }: { historyTab: boolean }) {
+function libraryPath(tab: string) {
+  if (tab === 'downloads') return '/me/downloads'
+  if (tab === 'history') return '/me/history'
+  return window.panda.downloads ? '/me/favorites' : '/me'
+}
+
+export function LibraryPage({ tab }: { tab: 'favorites' | 'history' | 'downloads' }) {
   const route = useRoute()
   const { state, dispatch } = useUser()
   const confirm = useConfirm()
   const notify = useNotify()
+  const historyTab = tab === 'history'
+  const downloads = Boolean(window.panda.downloads) && tab === 'downloads'
   const ids = historyTab ? state.history.map(entry => entry.id) : state.favorites
   const clear = async () => {
     if (!await confirm({ title: t.me.clearHistoryTitle, confirm: t.action.clear, danger: true })) return
     try { await dispatch({ type: 'history:clear' }); notify(t.toast.cleared) } catch (error) { notify(errorText(error)) }
   }
-  return <main className="page"><h1 className="sr-only">{historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={historyTab ? 'history' : 'favorites'} items={[{ value: 'favorites', label: t.me.favorites }, { value: 'history', label: t.me.history }]} onChange={value => go(value === 'history' ? '/me/history' : '/me', { replace: true })} /><div className="page__tools">{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
-    <LibraryResults key={route.key} cacheKey={pageMemoryKey(route.path, route.query)} ids={ids} historyTab={historyTab} history={state.history} />
+  const tabs = [
+    ...window.panda.downloads ? [{ value: 'downloads', label: extra.downloads }] : [],
+    { value: 'history', label: t.me.history },
+    { value: 'favorites', label: t.me.favorites },
+  ]
+  return <main className="page"><h1 className="sr-only">{downloads ? extra.downloads : historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={downloads ? 'downloads' : historyTab ? 'history' : 'favorites'} items={tabs} onChange={value => go(libraryPath(value), { replace: true })} /><div className="page__tools">{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
+    {downloads
+      ? <Suspense fallback={<Spinner />}><DownloadsPanel /></Suspense>
+      : <LibraryResults key={route.key} cacheKey={pageMemoryKey(route.path, route.query)} ids={ids} historyTab={historyTab} history={state.history} />}
   </main>
 }
 

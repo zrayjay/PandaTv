@@ -61,6 +61,8 @@ targets:
         group: App
       - path: App/PublicRouteProxy.swift
         group: App
+      - path: App/OfflineDownloads.swift
+        group: App
       - path: Tests
     settings:
       base:

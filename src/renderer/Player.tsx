@@ -496,7 +496,12 @@ function PlayerMedia({
   const save = async (v = video.current, positionOverride?: number) => {
     if (!v || !started.current) return
     const current = latest.current
-    const entry = playbackHistory(item.id, current.episode, dlnaPosition.current ?? positionOverride ?? v.currentTime, v.duration, nextEpisode(current.item, current.episode), Date.now(), current.item.episodeKeys)
+    const position = dlnaPosition.current ?? positionOverride ?? v.currentTime
+    const previous = state.history.find(entry => entry.id === item.id)
+    // Partial playback starts inside the cached prefix, so a shorter playhead must keep later progress.
+    if (installed.current?.source.partial && previous && previous.position > position &&
+      (episodeKey || previous.episodeKey ? episodeKey === previous.episodeKey : previous.episode === current.episode)) return
+    const entry = playbackHistory(item.id, current.episode, position, v.duration, nextEpisode(current.item, current.episode), Date.now(), current.item.episodeKeys)
     if (!entry) return
     if (episodeKey && entry.episode === current.episode) entry.episodeKey = episodeKey
     savingAt.current = Date.now()
@@ -998,7 +1003,9 @@ function PlayerMedia({
       }
       if (sourceHealthy.current) { captureFrame(v); keepPosition() }
       const position = retryPosition.current
-      const startAt = position === null ? resumePosition(initialHistory.current, episode, episodeKey) || startPosition(source, latest.current.settings)
+      // A partial cache only covers a prefix, so history past that prefix would stall or fall back online.
+      const startAt = source.partial ? Math.max(0, position ?? 0)
+        : position === null ? resumePosition(initialHistory.current, episode, episodeKey) || startPosition(source, latest.current.settings)
         : Math.max(0, position + offset)
       retryPosition.current ??= startAt
       detachMedia.current?.()
@@ -1102,7 +1109,7 @@ function PlayerMedia({
         try { instance.recoverMediaError() } catch { fail() }
       }
       failCurrent.current = fail
-      const startup = new StartupWatchdog(START_MS, () => { if (active && !sourceStarted && playRequested.current) fail() })
+      const startup = new StartupWatchdog(START_MS, () => { if (active && !sourceStarted && playRequested.current && !source.partial) fail() })
       startupWatch.current = startup
       const advance = () => {
         if (dlnaActive.current || dlnaConnecting.current) return
@@ -1112,7 +1119,7 @@ function PlayerMedia({
         void save()
       }
       on('loadedmetadata', () => {
-        if (!Number.isFinite(v.duration) || v.duration <= 0) return fail()
+        if (!Number.isFinite(v.duration) || v.duration <= 0) { if (!source.partial) fail(); return }
         v.defaultPlaybackRate = activeSpeed.current; v.playbackRate = activeSpeed.current
         setSpeed(activeSpeed.current)
         if (!reattaching) setReady(true)
@@ -1127,7 +1134,7 @@ function PlayerMedia({
           if (error.name === 'NotAllowedError') {
             if (!reattaching) sourceStarted = true
             setPaused(true); setWaiting(false)
-          } else if (error.name !== 'AbortError') fail()
+          } else if (error.name !== 'AbortError' && !source.partial) fail()
         })
       })
       on('durationchange', refresh); on('progress', refresh)
@@ -1238,18 +1245,24 @@ function PlayerMedia({
           prepared.current = following
           void window.panda.data.playback(item.id, following, sessionPreferences.wantedQuality(current.settings), current.item.episodeKeys?.[following - 1]).catch(() => {})
         }
-        if (!v.paused && current.settings.skipIntro && source.intro && v.currentTime >= source.intro.start && v.currentTime < source.intro.end) v.currentTime = Math.min(source.intro.end, v.duration)
+        if (!source.partial && !v.paused && current.settings.skipIntro && source.intro && v.currentTime >= source.intro.start && v.currentTime < source.intro.end && source.intro.end <= v.duration) v.currentTime = Math.min(source.intro.end, v.duration)
         if (started.current && Date.now() - savingAt.current >= HISTORY_SAVE_SECONDS * 1000) { captureFrame(v); void save() }
-        if (!v.paused && !v.seeking && current.settings.skipIntro && source.outro !== undefined && v.currentTime >= source.outro && v.currentTime < v.duration) {
+        if (!source.partial && !v.paused && !v.seeking && current.settings.skipIntro && source.outro !== undefined && v.currentTime >= source.outro && v.currentTime < v.duration) {
           if (current.settings.autoNext && !current.cancelled && following !== undefined) advanceEpisode(false)
           else v.currentTime = v.duration
         }
       })
-      on('ended', () => { setSourceNotice(undefined); advance() })
+      on('ended', () => {
+        setSourceNotice(undefined)
+        // An unfinished cache can reach the current prefix without finishing the episode.
+        if (source.partial) { v.pause(); return }
+        advance()
+      })
       // Android WebView can dispatch an error while attaching a cached episode
       // even though the current resource has no MediaError and starts normally.
       on('error', () => {
         if (!v.error) return
+        if (source.partial) return
         if (!hls.current) fail()
         // A buffered HLS stream can stop with only a native decode error and pause.
         else if (v.error.code === v.error.MEDIA_ERR_DECODE) recoverHls()
@@ -1290,7 +1303,7 @@ function PlayerMedia({
               errorRetry: { maxNumRetry: 3, retryDelayMs: 500, maxRetryDelayMs: 8_000 },
             },
           },
-          startPosition: position !== null || startAt > 0 ? startAt : -1,
+          startPosition: source.partial || position !== null || startAt > 0 ? startAt : -1,
         })
         hls.current = instance
         instance.on(Hls.Events.MANIFEST_PARSED, (_event, manifest) => {
@@ -1353,7 +1366,7 @@ function PlayerMedia({
           const verdict = shouldTakeOver(scene, bufferSamples.current, rules.buffer)
           // A short HLS buffer can keep decoding at full speed. Give a waiting
           // playhead time to refill before spending an automatic switch.
-          if (verdict.reason === 'stalled') { fail(); return }
+          if (verdict.reason === 'stalled') { if (source.partial) { alive(); return } fail(); return }
           const waitingForRefill = waitingAt !== undefined && latest.current.hasAlternative &&
             now - progressAt >= rules.buffer.playingRiseWindowSec * 1000
           // This is the one preventive switch that stays on a budget: the picture still
@@ -1365,7 +1378,10 @@ function PlayerMedia({
             return
           }
         }
-        if (sourceStarted && now - progressAt > (rules?.buffer.stallPositionSec ?? STALL_MS / 1000) * 1000) { alive(); fail() }
+        if (sourceStarted && now - progressAt > (rules?.buffer.stallPositionSec ?? STALL_MS / 1000) * 1000) {
+          alive()
+          if (!source.partial) fail()
+        }
       }, 1000)
       const frameMonitor = setInterval(() => {
         if (!active || address !== source.url || v.playbackRate !== activeSpeed.current || v.paused || v.ended || v.seeking || v.readyState < 2) { frameState = createFrameRateState(); return }
@@ -1450,6 +1466,27 @@ function PlayerMedia({
     const v = video.current
     if (v && appleMobile) v.setAttribute('webkit-playsinline', 'true')
   }, [appleMobile])
+
+  const resumeFromBackground = useRef(() => {})
+  resumeFromBackground.current = () => {
+    if (document.visibilityState !== 'visible') return
+    const v = video.current
+    if (!v || casting) return
+    if (v.error || (started.current && !v.currentSrc && !v.getAttribute('src'))) {
+      retry(true)
+      return
+    }
+    if (playRequested.current && v.paused && !v.ended) void v.play().catch(() => {})
+  }
+  useEffect(() => {
+    const resume = () => resumeFromBackground.current()
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('pageshow', resume)
+    return () => {
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('pageshow', resume)
+    }
+  }, [])
 
   const hide = () => {
     clearTimeout(idleTimer.current)

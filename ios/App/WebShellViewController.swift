@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import WebKit
 
@@ -6,6 +7,12 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
   private var proxyServer: LocalProxyServer?
   private var bootErrorLabel: UILabel?
   private var isFullscreen = false
+  private var offlineActive = 0
+  private var offlineBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+  private var contentProcessRestarts = 0
+  private var recoveringShell = false
+  private var platformName = "ios"
+  private var appVersion = "1.2.3"
   private let configureWebView: (WKWebViewConfiguration) -> Void
 
   init(configureWebView: @escaping (WKWebViewConfiguration) -> Void = { _ in }) {
@@ -41,7 +48,42 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
   override func viewDidLoad() {
     super.viewDidLoad()
     view.backgroundColor = UIColor(red: 11.0 / 255.0, green: 12.0 / 255.0, blue: 15.0 / 255.0, alpha: 1.0)
+    NotificationCenter.default.addObserver(self, selector: #selector(applicationDidEnterBackground),
+      name: UIApplication.didEnterBackgroundNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(applicationWillEnterForeground),
+      name: UIApplication.willEnterForegroundNotification, object: nil)
     startServerAndLoadWebView()
+  }
+
+  // iOS grants only a short while in the background; the page resumes the queue when it returns.
+  private func keepOfflineCopiesRunning(_ active: Int) {
+    offlineActive = active
+    if active > 0 {
+      beginOfflineBackgroundTask()
+    } else {
+      endOfflineBackgroundTask()
+    }
+  }
+
+  @objc private func applicationDidEnterBackground() {
+    if offlineActive > 0 { beginOfflineBackgroundTask() }
+  }
+
+  @objc private func applicationWillEnterForeground() {
+    recoverShell()
+  }
+
+  private func beginOfflineBackgroundTask() {
+    guard offlineBackgroundTask == .invalid else { return }
+    offlineBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "panda-offline") { [weak self] in
+      self?.endOfflineBackgroundTask()
+    }
+  }
+
+  private func endOfflineBackgroundTask() {
+    guard offlineBackgroundTask != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(offlineBackgroundTask)
+    offlineBackgroundTask = .invalid
   }
 
   private func startServerAndLoadWebView() {
@@ -52,15 +94,21 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
     let storageRoot = appSupport.appendingPathComponent("panda-storage", isDirectory: true)
     let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
     let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.3"
+    platformName = platform
+    appVersion = version
 
     let server = LocalProxyServer(
       webRoot: webRoot,
       storageRoot: storageRoot,
       platformName: platform,
-      appVersion: version
+      appVersion: version,
+      offlineRoot: appSupport.appendingPathComponent("panda-offline", isDirectory: true)
     )
     server.onNativeAction = { [weak self] event in
       self?.handleNativeAction(event)
+    }
+    server.onOfflineActive = { [weak self] active in
+      self?.keepOfflineCopiesRunning(active)
     }
 
     do {
@@ -78,23 +126,7 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
     config.allowsAirPlayForMediaPlayback = true
     configureWebView(config)
 
-    let bootstrapPayload: [String: Any] = [
-      "token": server.sessionSecret,
-      "platform": platform,
-      "version": version,
-      "arch": "arm64",
-      "origin": server.origin,
-    ]
-    if let jsonData = try? JSONSerialization.data(withJSONObject: bootstrapPayload),
-       let jsonText = String(data: jsonData, encoding: .utf8)
-    {
-      let script = WKUserScript(
-        source: "window.__PANDA_NATIVE__ = \(jsonText);",
-        injectionTime: .atDocumentStart,
-        forMainFrameOnly: true
-      )
-      config.userContentController.addUserScript(script)
-    }
+    installBootstrap(on: config.userContentController, server: server)
 
     let wv = WKWebView(frame: view.bounds, configuration: config)
     wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -207,6 +239,12 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
     completionHandler(.performDefaultHandling, nil)
   }
 
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    contentProcessRestarts = 0
+    bootErrorLabel?.removeFromSuperview()
+    bootErrorLabel = nil
+  }
+
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
     if (error as NSError).code != NSURLErrorCancelled { showBootError() }
   }
@@ -216,7 +254,78 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    showBootError("请重新打开 Panda")
+    // Frequent native seeks, or a long stay in the background, can jetsam the
+    // WebContent process. Reload the shell instead of leaving a black screen.
+    recoverShell(forceReload: true)
+  }
+
+  private func recoverShell(forceReload: Bool = false) {
+    guard !recoveringShell, let server = proxyServer, webView != nil else { return }
+    recoveringShell = true
+    defer { recoveringShell = false }
+
+    try? AVAudioSession.sharedInstance().setActive(true)
+    let previousOrigin = server.origin
+    do {
+      _ = try server.recoverIfNeeded()
+    } catch {
+      showBootError()
+      return
+    }
+
+    let originChanged = server.origin != previousOrigin
+    installBootstrap(on: webView.configuration.userContentController, server: server)
+    if forceReload || originChanged || contentProcessRestarts > 0 {
+      reloadShell()
+      return
+    }
+
+    webView.evaluateJavaScript("document.readyState") { [weak self] _, error in
+      guard let self else { return }
+      if error != nil { self.reloadShell() }
+    }
+  }
+
+  private func reloadShell() {
+    guard contentProcessRestarts < 3, let server = proxyServer else {
+      showBootError("请重新打开 Panda")
+      return
+    }
+    contentProcessRestarts += 1
+    bootErrorLabel?.removeFromSuperview()
+    bootErrorLabel = nil
+    webView.load(URLRequest(url: shellURL(for: server)))
+  }
+
+  private func shellURL(for server: LocalProxyServer) -> URL {
+    if let current = webView.url, current.host == "127.0.0.1" || current.host == "localhost" {
+      var components = URLComponents(url: current, resolvingAgainstBaseURL: false)
+      components?.scheme = "http"
+      components?.host = "127.0.0.1"
+      components?.port = Int(server.port)
+      if let url = components?.url { return url }
+    }
+    return URL(string: "\(server.origin)/index.html") ?? URL(fileURLWithPath: "/")
+  }
+
+  private func installBootstrap(on controller: WKUserContentController, server: LocalProxyServer) {
+    let remaining = controller.userScripts.filter { !$0.source.contains("__PANDA_NATIVE__") }
+    controller.removeAllUserScripts()
+    remaining.forEach { controller.addUserScript($0) }
+    let payload: [String: Any] = [
+      "token": server.sessionSecret,
+      "platform": platformName,
+      "version": appVersion,
+      "arch": "arm64",
+      "origin": server.origin,
+    ]
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+          let jsonText = String(data: jsonData, encoding: .utf8) else { return }
+    controller.addUserScript(WKUserScript(
+      source: "window.__PANDA_NATIVE__ = \(jsonText);",
+      injectionTime: .atDocumentStart,
+      forMainFrameOnly: true
+    ))
   }
 
   func webView(

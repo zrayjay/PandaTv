@@ -53,7 +53,14 @@ class LocalProxyServer(
     private val updater: MobileUpdater? = null,
     private val onInstallApk: ((File) -> String)? = null,
     private val context: android.content.Context? = null,
+    offlineRoot: File? = null,
+    private val onOfflineActive: ((Int) -> Unit)? = null,
 ) {
+    private val offline = offlineRoot?.let { root ->
+        OfflineDownloads(root) { url ->
+            isOwnMediaAddress(url) && (url.encodedPath == "/__panda/seg/$sessionKey" || url.encodedPath.startsWith("/__panda/playlist/$sessionKey/"))
+        }
+    }
     private val tvBox by lazy { context?.let { app.panda.tv.tvbox.TvBoxNativeHost(it, { port }, onCloudLogin = { scope, provider, specs ->
         onNativeAction?.invoke(NativeAction("cloud-login", gson.toJsonTree(mapOf("scope" to scope, "provider" to provider.id,
             "specs" to specs.map { mapOf("url" to it.url, "md5" to it.md5) })).asJsonObject))
@@ -156,6 +163,7 @@ class LocalProxyServer(
     fun stop() {
         casting?.close()
         tvBox?.close()
+        offline?.close()
         running.set(false)
         try {
             serverSocket?.close()
@@ -297,6 +305,7 @@ class LocalProxyServer(
                     }
                     handleUpdateStatus(output)
                 }
+                req.path.startsWith("/__panda/offline/") -> handleOffline(req, output)
                 req.path == "/__panda/update/install" && req.method == "POST" -> {
                     if (!isAuthorizedHeader(req)) {
                         writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
@@ -876,6 +885,119 @@ class LocalProxyServer(
         snapshot.error?.let { addProperty("error", it) }
     }
 
+    private fun handleOffline(req: HttpReq, output: OutputStream) {
+        val downloads = offline
+        if (downloads == null) {
+            writeResponse(output, 404, corsHeaders(), ByteArray(0))
+            return
+        }
+        val action = req.path.removePrefix("/__panda/offline/")
+        if (action.startsWith("$sessionKey/") && (req.method == "GET" || req.method == "HEAD")) {
+            serveOfflineFile(req, output, downloads, downloads.file(action.removePrefix("$sessionKey/")))
+            return
+        }
+        if (!isAuthorizedHeader(req)) {
+            writeResponse(output, 401, corsHeaders(), ByteArray(0))
+            return
+        }
+        try {
+            val body = if (req.method == "POST") JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject else JsonObject()
+            when {
+                action == "status" && req.method == "GET" -> {
+                    writeJson(output, 200, downloads.status(networkKind()))
+                    return
+                }
+                req.method != "POST" -> {
+                    writeResponse(output, 405, corsHeaders(), ByteArray(0))
+                    return
+                }
+                action == "start" -> downloads.start(body.get("id").asString, body.get("url").asString, body.get("format").asString)
+                action == "stop" -> downloads.stop(body.get("id").asString)
+                action == "remove" -> downloads.remove(body.getAsJsonArray("ids").take(500).map { it.asString })
+                action == "keepalive" -> onOfflineActive?.invoke(body.get("active").asInt.coerceAtLeast(0))
+                else -> {
+                    writeResponse(output, 404, corsHeaders(), ByteArray(0))
+                    return
+                }
+            }
+            writeResponse(output, 204, corsHeaders(), ByteArray(0))
+        } catch (_: Exception) {
+            writeResponse(output, 400, corsHeaders(), ByteArray(0))
+        }
+    }
+
+    private fun serveOfflineFile(req: HttpReq, output: OutputStream, downloads: OfflineDownloads, file: File?) {
+        if (file == null) {
+            writeResponse(output, 404, corsHeaders(), ByteArray(0))
+            return
+        }
+        val available = file.length()
+        val total = downloads.servedTotal(file)
+        val range = OfflineDownloads.byteRange(req.headers["range"], total)
+        val headers = LinkedHashMap<String, String>(corsHeaders()).apply {
+            put("Content-Type", OfflineDownloads.contentType(if (file.name.endsWith(".part")) "media.mp4" else file.name))
+            put("Accept-Ranges", "bytes")
+            put("Cache-Control", "no-store")
+        }
+        if (range != null && range.isEmpty()) {
+            headers["Content-Range"] = "bytes */$total"
+            writeResponse(output, 416, headers, ByteArray(0))
+            return
+        }
+        val start = range?.first ?: 0L
+        var end = range?.last ?: (total - 1)
+        if (end >= available) {
+            if (!downloads.awaitBytes(file, end + 1, 8_000)) {
+                if (available <= start) {
+                    headers["Content-Range"] = "bytes */$total"
+                    writeResponse(output, 416, headers, ByteArray(0))
+                    return
+                }
+                end = available - 1
+            }
+        }
+        val length = end - start + 1
+        if (range != null) headers["Content-Range"] = "bytes $start-$end/$total"
+        val status = if (range != null) 206 else 200
+        try {
+            writeResponseHeaders(output, status, headers, length)
+            if (req.method != "HEAD") {
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(start)
+                    val buffer = ByteArray(64 * 1024)
+                    var remaining = length
+                    while (remaining > 0L) {
+                        val n = raf.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                        if (n <= 0) break
+                        output.write(buffer, 0, n)
+                        remaining -= n
+                    }
+                }
+            }
+            output.flush()
+        } catch (_: Exception) {
+            // The player sought or closed the copy.
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun networkKind(): String {
+        val manager = context?.getSystemService(android.net.ConnectivityManager::class.java) ?: return "unknown"
+        return try {
+            val network = manager.activeNetwork ?: return "none"
+            val caps = manager.getNetworkCapabilities(network) ?: return "none"
+            when {
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "none"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) || manager.isActiveNetworkMetered -> "cellular"
+                else -> "wifi"
+            }
+        } catch (_: Exception) {
+            "unknown"
+        }
+    }
+
     private fun writeJson(output: OutputStream, status: Int, obj: JsonObject) {
         writeResponse(
             output,
@@ -1097,6 +1219,7 @@ class LocalProxyServer(
             405 -> "Method Not Allowed"
             409 -> "Conflict"
             413 -> "Payload Too Large"
+            416 -> "Range Not Satisfiable"
             500 -> "Internal Server Error"
             501 -> "Not Implemented"
             502 -> "Bad Gateway"

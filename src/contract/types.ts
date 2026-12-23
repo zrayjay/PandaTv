@@ -149,6 +149,8 @@ export interface Playback {
   builtinDrpy?: boolean
   /** 这一条线路地址的稳定标识；同一片源的两个镜像地址互不相同，玩家用它跳过已失败地址 */
   candidateId?: string
+  /** An unfinished offline copy; the player may only reach the cached prefix. */
+  partial?: boolean
   /** A proposed source switch becomes current only after the player accepts it. */
   selectionId?: number
   /** hls 交给 hls.js，mp4 直接给 <video> */

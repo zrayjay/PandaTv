@@ -13,6 +13,7 @@ import { pageMemory, pageMemoryKey } from './page-memory'
 import { ChannelPage, DetailPage, HomePage, LibraryPage, mediaTypes, PersonPage, MobileWatchPage, RecoveryPage, SearchPage, SettingsPage } from './pages'
 import { isMobilePlatform, useDeviceLayout, type FormFactor } from './device'
 const Player = lazy(() => import('./Player'))
+const DownloadWorkPage = lazy(() => import('./Downloads').then(module => ({ default: module.DownloadWorkPage })))
 
 function WindowControls({ state }: { state: WindowState }) {
   const notify = useNotify()
@@ -176,7 +177,7 @@ function isBrowseTab(path: string) {
 }
 
 function isPersonalTab(path: string) {
-  return ['/me', '/me/favorites', '/me/history', '/settings'].includes(path)
+  return ['/me', '/me/favorites', '/me/history', '/me/downloads', '/settings'].includes(path)
 }
 
 function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchOpenChange }: { path: string; query: string; routeKey: string; scrolled: boolean; hidden: boolean; formFactor: FormFactor; onSearchOpenChange(open: boolean): void }) {
@@ -232,7 +233,7 @@ function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchO
     {isRootTab ? <a className="topbar__logo" href="#/" aria-label={t.nav.home}><img src={logo} alt="" /></a> : <IconButton name="arrow-left" label={t.action.back} className="topbar__back" onClick={() => back()} />}
     <nav className="nav" ref={nav}>{[{ path: '/', label: t.nav.home }, ...mediaTypes.map(type => ({ path: `/channel/${type}`, label: t.nav[type] }))].map(entry => <a className="nav__item" key={entry.path} href={`#${entry.path}`} aria-current={entry.path === path ? 'page' : undefined}>{entry.label}</a>)}<span className="nav__indicator" ref={indicator} /></nav>
     <div className="topbar__spacer" /><SearchBox {...searchProps} />
-    <div className="topbar__actions"><Tip label={t.nav.me}><a className="icon-btn" href="#/me" aria-label={t.nav.me} aria-current={path.startsWith('/me') ? 'page' : undefined}><Icon name="user" /></a></Tip><Tip label={t.nav.settings}><a className="icon-btn" href="#/settings" aria-label={t.nav.settings} aria-current={path === '/settings' ? 'page' : undefined}><Icon name="settings" /></a></Tip></div>
+    <div className="topbar__actions"><Tip label={t.nav.me}><a className="icon-btn" href={window.panda.downloads ? '#/me/downloads' : '#/me'} aria-label={t.nav.me} aria-current={path.startsWith('/me') ? 'page' : undefined}><Icon name="user" /></a></Tip><Tip label={t.nav.settings}><a className="icon-btn" href="#/settings" aria-label={t.nav.settings} aria-current={path === '/settings' ? 'page' : undefined}><Icon name="settings" /></a></Tip></div>
   </header>
 }
 
@@ -240,7 +241,7 @@ function TabletRail({ path }: { path: string }) {
   const tabs = [
     { href: '#/', label: t.nav.home, icon: 'home' as const, active: path === '/' },
     { href: '#/channel/tv', label: extra.navChannels, icon: 'tv' as const, active: path.startsWith('/channel/') },
-    { href: '#/me', label: t.nav.me, icon: 'user' as const, active: path.startsWith('/me') },
+    { href: window.panda.downloads ? '#/me/downloads' : '#/me', label: t.nav.me, icon: 'user' as const, active: path.startsWith('/me') },
     { href: '#/settings', label: t.nav.settings, icon: 'settings' as const, active: path === '/settings' },
   ]
   return <nav className="tablet-rail" aria-label={extra.bottomNav}>
@@ -253,7 +254,7 @@ function BottomNav({ path }: { path: string }) {
   const tabs: Array<{ href: string; label: string; icon: 'home' | 'tv' | 'user' | 'settings'; active: boolean }> = [
     { href: '#/', label: t.nav.home, icon: 'home', active: path === '/' },
     { href: '#/channel/tv', label: extra.navChannels, icon: 'tv', active: path.startsWith('/channel/') },
-    { href: '#/me', label: t.nav.me, icon: 'user', active: path.startsWith('/me') },
+    { href: window.panda.downloads ? '#/me/downloads' : '#/me', label: t.nav.me, icon: 'user', active: path.startsWith('/me') },
     { href: '#/settings', label: t.nav.settings, icon: 'settings', active: path === '/settings' },
   ]
   return <nav className="bottom-nav" aria-label={extra.bottomNav}>
@@ -376,7 +377,8 @@ function AppContent() {
   const [phoneSearchOpen, setPhoneSearchOpen] = useState(false)
   const phoneSearchActive = isPhone && (phoneSearchOpen || route.path === '/search')
   const showTabs = mobile && isBrowseTab(route.path)
-  const hidePhoneTopbar = isPhone && isPersonalTab(route.path)
+  const downloadWork = route.path.match(/^\/me\/downloads\/([^/]+)$/)
+  const hidePhoneTopbar = isPhone && (isPersonalTab(route.path) || Boolean(downloadWork))
   const showBottomNav = isPhone && (showTabs || hidePhoneTopbar) && !phoneSearchOpen
   useEffect(() => {
     setTopbarHidden(false)
@@ -473,7 +475,12 @@ function AppContent() {
   else if (detailing) page = <DetailPage id={detailing[1]} key={route.path} />
   else if (/^\/person\/\d+$/.test(route.path)) page = <PersonPage id={route.path.slice(8)} key={route.path} />
   else if (route.path === '/search') page = searchQuery ? <SearchPage key={searchQuery} query={searchQuery} /> : <SearchHome />
-  else if (['/me', '/me/favorites', '/me/history'].includes(route.path)) page = <LibraryPage historyTab={route.path === '/me/history'} />
+  else if (['/me', '/me/favorites', '/me/history', '/me/downloads'].includes(route.path)) page = <LibraryPage tab={
+    route.path === '/me/history' ? 'history'
+      : route.path === '/me/downloads' || (route.path === '/me' && Boolean(window.panda.downloads)) ? 'downloads'
+        : 'favorites'
+  } />
+  else if (downloadWork) page = <Suspense fallback={<main className="page"><Spinner /></main>}><DownloadWorkPage key={route.path} id={downloadWork[1]} /></Suspense>
   else if (route.path === '/settings') page = <SettingsPage tablet={formFactor === 'tablet'} />
   else page = <main className="page"><EmptyState text={extra.pageNotFound}><a className="btn" href="#/">{t.nav.home}</a></EmptyState></main>
   const fullStage = (Boolean(playing) || mobileWatch) && user.ready && !user.error

@@ -5,7 +5,9 @@ import type { CustomRoutes } from '../shared/custom-routes'
 import type { DrpyRoutes } from '../shared/drpy-routes'
 import { CombinedPlaybackRoutes } from '../shared/playback-routes'
 import { MobileDoubanService } from './douban'
-import { loadNativeConfig, nativeAction } from './native-bridge'
+import { createMobileDownloads, OFFLINE_CANDIDATE, type MobileDownloads } from './downloads'
+import { loadNativeConfig, nativeAction, nativeOfflineHost, storageRead, storageWrite } from './native-bridge'
+import type { MediaItem } from '../contract/types'
 import type { MobilePlaybackService } from './playback'
 import { createMobileUpdater } from './updates'
 import { mobileUserStore } from './user-store'
@@ -38,6 +40,27 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   const withRoutes = <T>(call: (routes: CustomRoutes) => Promise<T>) => getRoutes().then(call)
   const withDrpy = <T>(call: (drpy: DrpyRoutes) => Promise<T>) => getDrpy().then(call)
   const withPlayback = <T>(call: (playback: MobilePlaybackService) => Promise<T>) => getPlayback().then(call)
+  const downloads: MobileDownloads | undefined = cfg.token ? createMobileDownloads({
+    host: nativeOfflineHost(),
+    store: { read: storageRead, write: storageWrite },
+    online: () => navigator.onLine,
+    resolve: task => withPlayback(playback => playback.playback(task.workId, task.episode, task.quality, task.episodeKey)),
+  }) : undefined
+  // A title with downloads opens from its saved copy when the catalogue cannot be reached.
+  const withSaved = async <T>(id: string, online: () => Promise<T>, saved: (work: MediaItem) => NoInfer<T> | undefined | Promise<NoInfer<T> | undefined>): Promise<T> => {
+    const work = await downloads?.work(id).catch(() => undefined)
+    if (!work) return online()
+    const fallback = async (error?: unknown) => {
+      const value = await saved(work)
+      if (value === undefined) throw error ?? new Error(extra.networkError)
+      return value
+    }
+    if (!navigator.onLine) return fallback()
+    try { return await online() } catch (error) { return fallback(error) }
+  }
+  const allowPartialCopy = () => !navigator.onLine || /(?:\?|&)cache=1(?:&|$)/.test(location.hash)
+  const offlineCopy = (id: string, episode: number, key?: string) =>
+    downloads?.offlinePlayback(id, episode, key, allowPartialCopy()).catch(() => undefined) ?? Promise.resolve(undefined)
   let danmu: Promise<InstanceType<typeof import('../main/danmu/service').DanmuService>> | undefined
   const danmuStarts = new Map<string, AbortController>()
   const updater = createMobileUpdater()
@@ -74,6 +97,7 @@ export async function installMobileBridge(): Promise<PandaBridge> {
 
   const bridge: PandaBridge = {
     cast: mobileCast(cfg),
+    downloads,
     routes: cfg.platform === 'android' ? {
       get: () => withRoutes(routes => routes.get()),
       config: id => withRoutes(routes => routes.config(id)),
@@ -110,9 +134,9 @@ export async function installMobileBridge(): Promise<PandaBridge> {
       home: () => douban.home(),
       filters: type => douban.filters(type),
       channel: (type, query, cursor) => douban.channel(type, query, cursor),
-      detail: id => douban.detail(id),
-      subject: id => douban.subject(id),
-      related: id => douban.related(id),
+      detail: id => withSaved(id, () => douban.detail(id), work => work),
+      subject: id => withSaved(id, () => douban.subject(id), work => work),
+      related: id => withSaved(id, () => douban.related(id), () => []),
       byIds: ids => douban.byIds(ids),
       libraryPage: (ids, cursor, request, cachedOnly) => douban.libraryPage(ids, cursor, request, cachedOnly),
       cancelLibrary: async request => { douban.cancelLibrary(request) },
@@ -123,12 +147,22 @@ export async function installMobileBridge(): Promise<PandaBridge> {
       hotSearches: () => douban.hotSearches(),
       person: id => douban.person(id),
       personWorks: (id, cursor) => douban.personWorks(id, cursor),
-      availability: (id, episode, key) => withPlayback(playback => playback.availability(id, episode, key)),
-      playback: (id, episode, quality, episodeKey) => withPlayback(playback => playback.playback(id, episode, quality, episodeKey)),
+      availability: (id, episode, key) => withSaved(id, () => withPlayback(playback => playback.availability(id, episode, key)),
+        () => downloads?.offlineAvailability(id)),
+      playback: async (id, episode, quality, episodeKey) =>
+        await offlineCopy(id, episode, episodeKey) ?? withPlayback(playback => playback.playback(id, episode, quality, episodeKey)),
       retryPlayback: (id, episode, quality, failure) => withPlayback(playback => playback.retryPlayback(id, episode, quality, failure)),
-      sources: (id, episode, episodeKey) => withPlayback(playback => playback.sources(id, episode, episodeKey)),
+      sources: async (id, episode, episodeKey) => !navigator.onLine && await offlineCopy(id, episode, episodeKey)
+        ? { list: [] }
+        : withPlayback(playback => playback.sources(id, episode, episodeKey)),
       playbackRules: () => withPlayback(playback => playback.playbackRules()),
-      prepareSwitch: (id, episode, options) => withPlayback(playback => playback.prepareSwitch(id, episode, options)),
+      prepareSwitch: async (id, episode, options) => {
+        // A failed copy, a retry or a chosen line goes back to the online sources.
+        const offline = !options.from && !options.automatic && !options.retry &&
+          !options.failedCandidates?.some(candidate => candidate.startsWith(OFFLINE_CANDIDATE))
+          ? await offlineCopy(id, episode, options.episodeKey) : undefined
+        return offline ?? withPlayback(playback => playback.prepareSwitch(id, episode, options))
+      },
       acceptSwitch: (id, episode, selectionId, episodeKey) => withPlayback(playback => playback.acceptSwitch(id, episode, selectionId, episodeKey)),
       confirmPlayback: (id, episode, line, key) => withPlayback(playback => playback.confirmPlayback(id, episode, line, key)),
       align: input => withPlayback(playback => playback.align(input)),

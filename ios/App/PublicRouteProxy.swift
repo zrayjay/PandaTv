@@ -30,10 +30,44 @@ final class PublicRouteProxy {
 
   deinit { stop() }
 
+  var isReady: Bool {
+    lock.lock()
+    let listener = self.listener
+    let port = self.port
+    lock.unlock()
+    guard port != 0, let listener else { return false }
+    if case .ready = listener.state { return true }
+    return false
+  }
+
   func start() throws {
-    if listener != nil, port != 0 { return }
+    try start(preferredPort: 0)
+  }
+
+  func recoverIfNeeded() throws {
+    if isReady { return }
+    let preferred = port
+    stop()
+    try start(preferredPort: preferred)
+  }
+
+  private func start(preferredPort: UInt16) throws {
+    if isReady { return }
+    if listener != nil { stop() }
+    if try bind(preferredPort: preferredPort) { return }
+    if preferredPort != 0, try bind(preferredPort: 0) { return }
+    throw URLError(.cannotConnectToHost)
+  }
+
+  @discardableResult
+  private func bind(preferredPort: UInt16) throws -> Bool {
     let parameters = NWParameters.tcp
-    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    parameters.allowLocalEndpointReuse = true
+    if preferredPort != 0, let endpointPort = NWEndpoint.Port(rawValue: preferredPort) {
+      parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: endpointPort)
+    } else {
+      parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    }
     let listener = try NWListener(using: parameters)
     let ready = DispatchSemaphore(value: 0)
     var startError: Error?
@@ -58,9 +92,17 @@ final class PublicRouteProxy {
     lock.unlock()
     listener.start(queue: queue)
     guard ready.wait(timeout: .now() + 15) == .success, startError == nil, port != 0 else {
-      stop()
-      throw startError ?? URLError(.cannotConnectToHost)
+      listener.stateUpdateHandler = nil
+      listener.cancel()
+      lock.lock()
+      if self.listener === listener {
+        self.listener = nil
+        port = 0
+      }
+      lock.unlock()
+      return false
     }
+    return true
   }
 
   func stop() {
@@ -139,6 +181,30 @@ final class PublicRouteProxy {
       throw URLError(.badServerResponse)
     }
     return (bytes, response)
+  }
+
+  func stream(
+    _ request: URLRequest, session: URLSession, followRedirects: Bool
+  ) async throws -> (SessionChunkReader, HTTPURLResponse) {
+    guard let url = request.url, Self.isAllowedURL(url) else { throw URLError(.badURL) }
+    let lease = TargetLease(proxy: self)
+    lease.acquire(url: url)
+    let reader = SessionChunkReader()
+    reader.onFinish = { lease.releaseAll() }
+    let delegate = PublicRouteStreamDelegate(
+      password: password, port: port, followRedirects: followRedirects, lease: lease, reader: reader
+    )
+    reader.retainedDelegate = delegate
+    let task = session.dataTask(with: request)
+    task.delegate = delegate
+    reader.attach(task)
+    task.resume()
+    do {
+      return (reader, try await reader.waitForResponse())
+    } catch {
+      reader.cancel()
+      throw error
+    }
   }
 
   fileprivate static func targetKey(host: String, port: UInt16) -> String {
@@ -334,7 +400,7 @@ private final class TargetLease: @unchecked Sendable {
   }
 }
 
-private final class PublicRouteTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private class PublicRouteTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   private let authentication: PublicProxyAuthentication
   private let followRedirects: Bool
   private let lease: TargetLease?
@@ -378,6 +444,30 @@ private final class PublicRouteTaskDelegate: NSObject, URLSessionTaskDelegate, @
     }
     lease?.acquire(url: url)
     completionHandler(scoped)
+  }
+}
+
+private final class PublicRouteStreamDelegate: PublicRouteTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
+  private let reader: SessionChunkReader
+
+  init(password: String, port: UInt16, followRedirects: Bool, lease: TargetLease, reader: SessionChunkReader) {
+    self.reader = reader
+    super.init(password: password, port: port, followRedirects: followRedirects, lease: lease)
+  }
+
+  func urlSession(
+    _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+  ) {
+    completionHandler(reader.accept(response: response) ? .allow : .cancel)
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    reader.accept(data: data)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    reader.complete(error)
   }
 }
 

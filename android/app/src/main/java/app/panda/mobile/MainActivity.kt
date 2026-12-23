@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private var exitToast: Toast? = null
     private var cloudLoginDialog: CloudDriveLoginDialog? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var askedNotifications = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,6 +86,8 @@ class MainActivity : Activity() {
             updater = updater,
             onInstallApk = { apk -> requestInstallApkSync(apk) },
             context = applicationContext,
+            offlineRoot = File(filesDir, "panda-offline"),
+            onOfflineActive = { count -> runOnUiThread { updateOfflineService(count) } },
         )
         val dlna = Dlna()
         server.casting = MobileCasting({ discoverReceivers(dlna) }, dlna, server::prepareCast)
@@ -170,6 +173,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateOfflineService(count: Int) {
+        if (isFinishing || isDestroyed) return
+        if (count > 0 && !askedNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            askedNotifications = true
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATIONS_REQUEST)
+        }
+        OfflineDownloadService.update(this, count)
+    }
+
     override fun onDestroy() {
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
@@ -184,6 +198,7 @@ class MainActivity : Activity() {
         pendingInstallApk = null
         cloudLoginDialog?.dismiss()
         cloudLoginDialog = null
+        OfflineDownloadService.update(this, 0)
         proxyServer?.stop()
         proxyServer = null
         mobileUpdater = null
@@ -543,5 +558,6 @@ class MainActivity : Activity() {
     companion object {
         private const val BACK_EXIT_WINDOW_MS = 2000L
         private const val FILE_CHOOSER_REQUEST = 4107
+        private const val NOTIFICATIONS_REQUEST = 4108
     }
 }

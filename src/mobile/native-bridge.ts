@@ -4,6 +4,7 @@ import { MAX_ROUTE_BYTES } from '../shared/custom-route-constants'
 import { toBase64Url } from '../shared/hash'
 import { apiHeaders } from '../shared/custom-route-address'
 import { nativeMediaUrl } from '../shared/tvbox-service'
+import type { NativeStatus, OfflineHost } from './downloads'
 
 export interface NativeHostConfig {
   token: string
@@ -267,6 +268,43 @@ export async function storageWrite(key: string, value: string): Promise<void> {
     body: value,
   })
   if (!res.ok) throw new Error(`Storage write failed (${res.status})`)
+}
+
+const MAX_POSTER_BYTES = 512 * 1024
+
+/** The shell's offline store: files live in app-private storage and play through the loopback proxy. */
+export function nativeOfflineHost(): OfflineHost {
+  const cfg = getNativeConfigSync()
+  const call = async (path: string, body?: unknown) => {
+    const res = await fetch(`${cfg.origin}/__panda/offline/${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Panda-Token': cfg.token },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+    })
+    if (!res.ok) throw new Error(`Offline request failed (${res.status})`)
+    return res
+  }
+  return {
+    status: async () => (await (await call('status')).json()) as NativeStatus,
+    start: async (id, url, format) => { await call('start', { id, url, format }) },
+    stop: async id => { await call('stop', { id }) },
+    remove: async ids => { await call('remove', { ids }) },
+    keepAlive: async active => { await call('keepalive', { active }) },
+    address: (id, format) => `${cfg.origin}/__panda/offline/${cfg.token}/${id}/${format === 'mp4' ? 'media.mp4' : 'index.m3u8'}`,
+    poster: async url => {
+      const res = await fetch(url, { cache: 'no-store' })
+      if (!res.ok) return null
+      const blob = await res.blob()
+      if (!blob.size || blob.size > MAX_POSTER_BYTES || !blob.type.startsWith('image/')) return null
+      return new Promise<string | null>(resolve => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
+        reader.onerror = () => resolve(null)
+        reader.readAsDataURL(blob)
+      })
+    },
+  }
 }
 
 export async function nativeAction(name: 'fullscreen' | 'fullscreen-orientation' | 'open-url', payload: Record<string, unknown>): Promise<void> {

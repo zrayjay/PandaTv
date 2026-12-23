@@ -64,8 +64,54 @@ export type MobileCast = {
   stop(id: string): Promise<void>
 }
 
+export type DownloadState = 'queued' | 'resolving' | 'downloading' | 'paused' | 'failed' | 'done'
+export interface DownloadTask {
+  id: string
+  workId: string
+  episode: number
+  episodeKey?: string
+  quality: Quality
+  state: DownloadState
+  /** 0–1 */
+  progress: number
+  bytes: number
+  /** Full size of the copy, once the source reports it or enough of an HLS copy has arrived to estimate it. */
+  totalBytes?: number
+  /** True once the cached prefix can start playback. */
+  playable?: boolean
+  /** Bytes per second while the copy is running. */
+  speed?: number
+  /** Copy shown under a failed task. */
+  error?: string
+  addedAt: number
+  doneAt?: number
+}
+export type DownloadSettings = { wifiOnly: boolean; concurrency: number }
+export type DownloadNetwork = 'wifi' | 'cellular' | 'none' | 'unknown'
+export interface DownloadSnapshot {
+  /** Newest first. Posters are self-contained so the list renders offline. */
+  works: MediaItem[]
+  tasks: DownloadTask[]
+  settings: DownloadSettings
+  storage: { used: number; free: number }
+  network: DownloadNetwork
+  /** Why queued tasks are not starting. */
+  blocked?: 'wifi' | 'offline'
+}
+export interface DownloadsApi {
+  get(): Promise<DownloadSnapshot>
+  subscribe(listener: (snapshot: DownloadSnapshot) => void): () => void
+  add(item: MediaItem, episodes: { episode: number; key?: string }[], quality: Quality): Promise<void>
+  pause(ids: string[]): Promise<void>
+  resume(ids: string[]): Promise<void>
+  remove(ids: string[]): Promise<void>
+  configure(patch: Partial<DownloadSettings>): Promise<void>
+}
+
 export interface PandaBridge {
   cast?: MobileCast
+  /** Offline copies; only the phone and tablet shells keep them. */
+  downloads?: DownloadsApi
   routes: CustomRoutesApi
   drpy: DrpyRoutesApi
   data: Omit<DataSource, 'detail'> & {
