@@ -59,6 +59,20 @@ final class PandaShellTests: XCTestCase {
     XCTAssertEqual(json["origin"] as? String, server.origin)
   }
 
+  func testProxyRecoversWhenListenerLooksReadyButDropsConnections() throws {
+    XCTAssertTrue(server.probeServing())
+    let previousPort = server.port
+    server.dropConnectionsForTests()
+    XCTAssertTrue(server.isServing)
+    XCTAssertFalse(server.probeServing())
+    XCTAssertEqual(try server.recoverIfNeeded(), previousPort)
+    XCTAssertTrue(server.probeServing())
+    let (data, response) = try syncRequest(URLRequest(url: try XCTUnwrap(URL(string: "\(server.origin)/__panda/config.json"))))
+    XCTAssertEqual(response.statusCode, 200)
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertEqual(json["token"] as? String, testKey)
+  }
+
   func testConfigAndStaticServing() throws {
     let configURL = URL(string: "\(server.origin)/__panda/config.json")!
     let (data, resp) = try syncRequest(URLRequest(url: configURL))

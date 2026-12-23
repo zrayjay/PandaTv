@@ -52,6 +52,8 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
       name: UIApplication.didEnterBackgroundNotification, object: nil)
     NotificationCenter.default.addObserver(self, selector: #selector(applicationWillEnterForeground),
       name: UIApplication.willEnterForegroundNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(applicationDidBecomeActive),
+      name: UIApplication.didBecomeActiveNotification, object: nil)
     startServerAndLoadWebView()
   }
 
@@ -70,6 +72,10 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
   }
 
   @objc private func applicationWillEnterForeground() {
+    recoverShell()
+  }
+
+  @objc private func applicationDidBecomeActive() {
     recoverShell()
   }
 
@@ -214,6 +220,8 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
     label.numberOfLines = 0
     label.textAlignment = .center
     label.text = message
+    label.isUserInteractionEnabled = true
+    label.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(retryBoot)))
     view.addSubview(label)
     bootErrorLabel = label
     NSLayoutConstraint.activate([
@@ -266,6 +274,7 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
 
     try? AVAudioSession.sharedInstance().setActive(true)
     let previousOrigin = server.origin
+    let healthy = server.probeServing()
     do {
       _ = try server.recoverIfNeeded()
     } catch {
@@ -275,7 +284,8 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
 
     let originChanged = server.origin != previousOrigin
     installBootstrap(on: webView.configuration.userContentController, server: server)
-    if forceReload || originChanged || contentProcessRestarts > 0 {
+    if forceReload || originChanged || !healthy || bootErrorLabel != nil {
+      if bootErrorLabel != nil { contentProcessRestarts = 0 }
       reloadShell()
       return
     }
@@ -284,6 +294,11 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
       guard let self else { return }
       if error != nil { self.reloadShell() }
     }
+  }
+
+  @objc private func retryBoot() {
+    contentProcessRestarts = 0
+    recoverShell(forceReload: true)
   }
 
   private func reloadShell() {

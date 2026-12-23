@@ -250,7 +250,16 @@ final class LocalProxyServer {
 
   private var offline: OfflineDownloads?
   private var listener: NWListener?
+  private var dropConnections = false
   private let queue = DispatchQueue(label: "app.panda.ios.proxy", qos: .userInitiated, attributes: .concurrent)
+  private let probeSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.timeoutIntervalForRequest = 1.2
+    config.timeoutIntervalForResource = 1.5
+    config.waitsForConnectivity = false
+    return URLSession(configuration: config)
+  }()
   private let stateLock = NSLock()
   private let airPlayLock = NSLock()
   private var airPlay: AirPlayRelay?
@@ -331,6 +340,28 @@ final class LocalProxyServer {
     return false
   }
 
+  /// Confirms the loopback listener still answers. iOS can leave NWListener in
+  /// `.ready` after suspend even though new connections are dropped.
+  func probeServing(timeout: TimeInterval = 1.2) -> Bool {
+    guard isServing, let url = URL(string: "\(origin)/__panda/config.json") else { return false }
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+    request.httpMethod = "GET"
+    let finished = DispatchSemaphore(value: 0)
+    var ok = false
+    let task = probeSession.dataTask(with: request) { data, response, _ in
+      if let http = response as? HTTPURLResponse, http.statusCode == 200, let data, !data.isEmpty {
+        ok = true
+      }
+      finished.signal()
+    }
+    task.resume()
+    if finished.wait(timeout: .now() + timeout + 0.3) == .timedOut {
+      task.cancel()
+      return false
+    }
+    return ok
+  }
+
   @discardableResult
   func start() throws -> UInt16 {
     try start(preferredPort: 0)
@@ -340,7 +371,7 @@ final class LocalProxyServer {
   /// Offline copies stay open so a background download is not discarded.
   @discardableResult
   func recoverIfNeeded() throws -> UInt16 {
-    if isServing { return port }
+    if isServing && probeServing() { return port }
     let preferred = port
     haltServing()
     return try start(preferredPort: preferred)
@@ -388,7 +419,15 @@ final class LocalProxyServer {
     }
 
     nwListener.newConnectionHandler = { [weak self] connection in
-      self?.handleConnection(connection)
+      guard let self else {
+        connection.cancel()
+        return
+      }
+      if self.dropConnections {
+        connection.cancel()
+        return
+      }
+      self.handleConnection(connection)
     }
 
     self.listener = nwListener
@@ -413,6 +452,7 @@ final class LocalProxyServer {
     listener?.cancel()
     listener = nil
     port = 0
+    dropConnections = false
     publicTextSession?.invalidateAndCancel()
     publicMediaSession?.invalidateAndCancel()
     publicTextSession = nil
@@ -425,6 +465,10 @@ final class LocalProxyServer {
   func interruptServingForTests() {
     listener?.cancel()
     publicRoutes.stop()
+  }
+
+  func dropConnectionsForTests() {
+    dropConnections = true
   }
 #endif
 
