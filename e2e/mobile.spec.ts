@@ -205,6 +205,13 @@ async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'ipados',
       return body === undefined ? route.fulfill({ status: 404 }) : route.fulfill({ body, contentType: 'application/vnd.apple.mpegurl' })
     }
     if (path.startsWith('/__panda/native/')) return route.fulfill({ status: 204 })
+    if (path.startsWith('/__panda/offline/')) {
+      if (path === '/__panda/offline/status' && request.method() === 'GET') {
+        return route.fulfill({ json: { tasks: {}, used: 0, free: 8 * 1024 * 1024 * 1024, network: 'wifi' } })
+      }
+      if (request.method() === 'POST') return route.fulfill({ status: 204 })
+      return route.fulfill({ status: 404 })
+    }
     if (path.startsWith('/__panda/img/')) return route.fulfill({ status: 404 })
     if (path.startsWith('/__panda/seg/')) return route.fulfill({ body: castVideo, contentType: 'video/mp4' })
     const file = path === '/' ? 'index.html' : path.substring(1)
@@ -3442,7 +3449,7 @@ test('a missing history entry can be removed and undone on a narrow phone', asyn
 test('a missing favorite can be removed by ID and stays removed after reload', async ({ page, browserName }) => {
   const { files } = await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
   files.set(primary, JSON.stringify({ ...initialUserState(), favorites: ['db-9999'] }))
-  await page.goto(origin + '/#/me')
+  await page.goto(origin + '/#/me/favorites')
   const main = page.locator('main')
   await main.getByRole('button', { name: '取消收藏', exact: true }).click()
   await expect(main.getByText('还没有收藏')).toBeVisible()

@@ -44,6 +44,14 @@ try {
       if (url.pathname === '/__panda/fetch') return route.fulfill({ status: 200, contentType: 'application/json',
         body: JSON.stringify({ items: [], subject_collection_items: [], total: 0, count: 0, list: [] }) })
       if (url.pathname.startsWith('/__panda/img/')) return route.fulfill({ status: 404 })
+      if (url.pathname.startsWith('/__panda/offline/')) {
+        if (url.pathname === '/__panda/offline/status' && request.method() === 'GET') {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+            tasks: {}, used: 0, free: 8 * 1024 * 1024 * 1024, network: 'wifi',
+          }) })
+        }
+        return route.fulfill({ status: request.method() === 'POST' ? 204 : 404 })
+      }
       const file = url.pathname === '/' ? 'index.html' : url.pathname.substring(1)
       return route.fulfill({ path: resolve('dist-mobile', file) })
     })
